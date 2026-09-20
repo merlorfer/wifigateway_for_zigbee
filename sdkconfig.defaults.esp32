@@ -1,0 +1,10 @@
+# Target: ESP32 (classic) - for a future ESP32-CAM gateway build.
+# The camera peripheral itself is not used by this firmware; only the plain
+# ESP32 WiFi/UART capability is needed. GW_UART_TX/RX_GPIO default to
+# GPIO1/3 (UART0, the same pins used for flashing) since ESP32-CAM has no
+# native USB and most other GPIOs are claimed by the camera/PSRAM/SD pins.
+# Disconnect the CLCode01 UART wire while reflashing over GPIO1/3, or move
+# the link to a free GPIO pair via `idf.py menuconfig` if the camera is
+# later wired in a way that frees one up.
+CONFIG_IDF_TARGET="esp32"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y

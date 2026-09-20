@@ -1,0 +1,43 @@
+menu "WiFi Gateway Configuration"
+
+    config GW_UART_PORT_NUM
+        int "UART port number used for the CLCode01 link"
+        default 1
+        help
+            UART1 is used so the gateway's own UART0/USB console stays free for
+            idf.py monitor. Change only if the target has no spare UART.
+
+    config GW_UART_TX_GPIO
+        int "UART TX GPIO (wire to CLCode01's UART RX pin)"
+        default 1 if IDF_TARGET_ESP32
+        default 4
+        help
+            On ESP32 (classic, e.g. a future ESP32-CAM gateway) this defaults to
+            GPIO1 (U0TXD), since most GPIOs are already claimed by the camera/PSRAM
+            pins there. Note GPIO1/3 are also the flashing UART on that target, so
+            the CLCode01 wire must be disconnected while reflashing the gateway.
+            On ESP32-C6/C3 (and most other targets) this defaults to a free GPIO
+            routed through the GPIO matrix — any free pin works, no fixed hardware
+            UART pins are required.
+
+    config GW_UART_RX_GPIO
+        int "UART RX GPIO (wire to CLCode01's UART TX pin)"
+        default 3 if IDF_TARGET_ESP32
+        default 5
+
+    config GW_UART_BAUD
+        int "UART baud rate (must match CLCode01's serial_interface=1 setting)"
+        default 115200
+
+    config GW_AP_SSID
+        string "Provisioning AP SSID"
+        default "GW_Setup"
+        help
+            SoftAP name shown on first boot (or after a failed STA connect) so the
+            WiFi credentials can be entered from a phone/laptop.
+
+    config GW_STA_CONNECT_TIMEOUT_SEC
+        int "STA connect timeout before falling back to AP mode (seconds)"
+        default 30
+
+endmenu

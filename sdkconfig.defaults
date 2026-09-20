@@ -1,0 +1,42 @@
+# WiFi Gateway - common SDK configuration defaults (all targets)
+# Target-specific settings (CONFIG_IDF_TARGET, flash size) live in
+# sdkconfig.defaults.<target> and are layered on top of this file by
+# `idf.py set-target <target>`.
+
+#
+# Partition Table
+#
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_OFFSET=0x8000
+CONFIG_PARTITION_TABLE_MD5=y
+# end of Partition Table
+
+# Wi-Fi Configuration
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=y
+CONFIG_ESP_WIFI_ENABLE_WPA3_SAE=n
+
+# SPIFFS Configuration
+CONFIG_SPIFFS_MAX_PARTITIONS=1
+
+# FreeRTOS
+CONFIG_FREERTOS_HZ=1000
+
+# Log Level
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
+
+# LWIP
+CONFIG_LWIP_MAX_SOCKETS=10
+CONFIG_LWIP_SO_RCVBUF=y
+
+# HTTP Server
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+CONFIG_HTTPD_MAX_URI_LEN=512
+
+# Compiler Optimization
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# Newlib - nano formatting
+CONFIG_LIBC_NEWLIB_NANO_FORMAT=y

@@ -1,0 +1,242 @@
+#include "wifi_prov.h"
+#include "sdkconfig.h"
+
+#include "esp_wifi.h"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_http_server.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/event_groups.h"
+
+#include <string.h>
+#include <stdlib.h>
+#include <ctype.h>
+
+static const char *TAG = "WIFI_PROV";
+
+#define NVS_NS      "gwwifi"
+#define NVS_KEY_SSID "ssid"
+#define NVS_KEY_PASS "pass"
+
+#define STA_CONNECTED_BIT BIT0
+#define STA_FAILED_BIT     BIT1
+
+static EventGroupHandle_t s_wifi_event_group;
+static int s_retry_count;
+#define STA_MAX_RETRY 5
+
+static const char *SETUP_PAGE =
+    "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>WiFi Gateway setup</title>"
+    "<style>body{font-family:sans-serif;max-width:400px;margin:40px auto;padding:0 16px}"
+    "input{width:100%;box-sizing:border-box;padding:8px;margin:6px 0 16px;font-size:1rem}"
+    "button{width:100%;padding:10px;font-size:1rem}</style></head><body>"
+    "<h2>WiFi Gateway setup</h2>"
+    "<p>Enter the home WiFi network this gateway should join.</p>"
+    "<form method='POST' action='/save'>"
+    "<label>SSID</label><input name='ssid' required maxlength='32'>"
+    "<label>Password</label><input name='pass' type='password' maxlength='64'>"
+    "<button type='submit'>Save &amp; reboot</button>"
+    "</form></body></html>";
+
+static void urldecode(char *dst, const char *src)
+{
+    while (*src) {
+        if (*src == '%' && isxdigit((unsigned char)src[1]) && isxdigit((unsigned char)src[2])) {
+            char hex[3] = { src[1], src[2], 0 };
+            *dst++ = (char)strtol(hex, NULL, 16);
+            src += 3;
+        } else if (*src == '+') {
+            *dst++ = ' ';
+            src++;
+        } else {
+            *dst++ = *src++;
+        }
+    }
+    *dst = '\0';
+}
+
+static void restart_task(void *arg)
+{
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    esp_restart();
+}
+
+static esp_err_t setup_get_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html");
+    httpd_resp_sendstr(req, SETUP_PAGE);
+    return ESP_OK;
+}
+
+static esp_err_t setup_save_handler(httpd_req_t *req)
+{
+    char buf[256];
+    int total = req->content_len < (int)sizeof(buf) - 1 ? req->content_len : (int)sizeof(buf) - 1;
+    int received = 0;
+    while (received < total) {
+        int r = httpd_req_recv(req, buf + received, total - received);
+        if (r <= 0) {
+            httpd_resp_send_500(req);
+            return ESP_FAIL;
+        }
+        received += r;
+    }
+    buf[received] = '\0';
+
+    char ssid_raw[64] = {0}, pass_raw[128] = {0};
+    char ssid[33] = {0}, pass[65] = {0};
+    httpd_query_key_value(buf, "ssid", ssid_raw, sizeof(ssid_raw));
+    httpd_query_key_value(buf, "pass", pass_raw, sizeof(pass_raw));
+    urldecode(ssid, ssid_raw);
+    urldecode(pass, pass_raw);
+
+    if (ssid[0] == '\0') {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing SSID");
+        return ESP_FAIL;
+    }
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        nvs_set_str(h, NVS_KEY_SSID, ssid);
+        nvs_set_str(h, NVS_KEY_PASS, pass);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+
+    httpd_resp_set_type(req, "text/html");
+    httpd_resp_sendstr(req,
+        "<!DOCTYPE html><html><body><p>Saved. Rebooting and connecting to "
+        "the network now&hellip;</p></body></html>");
+
+    xTaskCreate(restart_task, "wifi_restart", 2048, NULL, 5, NULL);
+    return ESP_OK;
+}
+
+static void start_setup_ap(void)
+{
+    esp_netif_create_default_wifi_ap();
+
+    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
+
+    wifi_config_t ap_cfg = {
+        .ap = {
+            .ssid_len = 0,
+            .channel = 1,
+            .authmode = WIFI_AUTH_OPEN,
+            .max_connection = 4,
+        },
+    };
+    strncpy((char *)ap_cfg.ap.ssid, CONFIG_GW_AP_SSID, sizeof(ap_cfg.ap.ssid) - 1);
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    ESP_LOGI(TAG, "Setup AP started: SSID='%s' (open), IP 192.168.4.1", CONFIG_GW_AP_SSID);
+
+    httpd_config_t http_cfg = HTTPD_DEFAULT_CONFIG();
+    httpd_handle_t server = NULL;
+    ESP_ERROR_CHECK(httpd_start(&server, &http_cfg));
+
+    httpd_uri_t root_uri = { .uri = "/", .method = HTTP_GET, .handler = setup_get_handler };
+    httpd_register_uri_handler(server, &root_uri);
+    httpd_uri_t save_uri = { .uri = "/save", .method = HTTP_POST, .handler = setup_save_handler };
+    httpd_register_uri_handler(server, &save_uri);
+
+    // Nothing else for the gateway to do until the user submits credentials
+    // and the device reboots.
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (s_retry_count < STA_MAX_RETRY) {
+            esp_wifi_connect();
+            s_retry_count++;
+        } else {
+            xEventGroupSetBits(s_wifi_event_group, STA_FAILED_BIT);
+        }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        s_retry_count = 0;
+        xEventGroupSetBits(s_wifi_event_group, STA_CONNECTED_BIT);
+    }
+}
+
+static bool try_connect_sta(const char *ssid, const char *pass)
+{
+    s_wifi_event_group = xEventGroupCreate();
+
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
+
+    esp_event_handler_instance_t wifi_handler, ip_handler;
+    esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, &wifi_handler);
+    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, &ip_handler);
+
+    wifi_config_t sta_cfg = { 0 };
+    strncpy((char *)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid) - 1);
+    strncpy((char *)sta_cfg.sta.password, pass, sizeof(sta_cfg.sta.password) - 1);
+    sta_cfg.sta.threshold.authmode = pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    ESP_LOGI(TAG, "Connecting to SSID '%s' (timeout %ds)...", ssid, CONFIG_GW_STA_CONNECT_TIMEOUT_SEC);
+
+    EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
+                                            STA_CONNECTED_BIT | STA_FAILED_BIT,
+                                            pdFALSE, pdFALSE,
+                                            pdMS_TO_TICKS(CONFIG_GW_STA_CONNECT_TIMEOUT_SEC * 1000));
+
+    esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_handler);
+    esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_handler);
+
+    if (bits & STA_CONNECTED_BIT) {
+        ESP_LOGI(TAG, "STA connected");
+        return true;
+    }
+
+    ESP_LOGW(TAG, "STA connect failed/timed out, falling back to setup AP");
+    esp_wifi_stop();
+    esp_wifi_deinit();
+    return false;
+}
+
+esp_err_t wifi_prov_run(void)
+{
+    char ssid[33] = {0}, pass[65] = {0};
+    bool have_creds = false;
+
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        size_t ssid_len = sizeof(ssid);
+        size_t pass_len = sizeof(pass);
+        if (nvs_get_str(h, NVS_KEY_SSID, ssid, &ssid_len) == ESP_OK && ssid[0] != '\0') {
+            nvs_get_str(h, NVS_KEY_PASS, pass, &pass_len);
+            have_creds = true;
+        }
+        nvs_close(h);
+    }
+
+    if (have_creds && try_connect_sta(ssid, pass)) {
+        return ESP_OK;
+    }
+
+    start_setup_ap(); // never returns
+    return ESP_FAIL;
+}
