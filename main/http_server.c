@@ -1,5 +1,7 @@
 #include "http_server.h"
 #include "uart_manager.h"
+#include "link_health.h"
+#include "oled_display.h"
 #include "common.h"
 
 #include "esp_http_server.h"
@@ -148,7 +150,6 @@ typedef struct {
 // clang-format off
 static const simple_route_t k_routes[] = {
     { "/api/status",             HTTP_GET,  { "get_status",          false, false } },
-    { "/api/rtc/set",            HTTP_POST, { "set_rtc",             true,  false } },
     { "/api/zigbee/permit-join", HTTP_POST, { "permit_join",         true,  false } },
     { "/api/devices",            HTTP_GET,  { "get_devices",         false, false } },
     { "/api/config",             HTTP_GET,  { "get_global_settings", false, false } },
@@ -168,6 +169,55 @@ static const simple_route_t k_routes[] = {
 };
 // clang-format on
 #define K_ROUTES_COUNT (sizeof(k_routes) / sizeof(k_routes[0]))
+
+// ============================================================================
+// POST /api/rtc/set — the web UI sends {"datetime":"YYYY-MM-DD HH:MM:SS"}
+// (the shape CLCode01's own local HTTP handler used), but the serial
+// set_rtc command expects separate numeric fields instead (see
+// CLCode01/main/ble_handlers.c handle_set_rtc), so it needs converting
+// rather than a straight passthrough — otherwise CLCode01 rejects it with
+// "Invalid time parameters" since it never finds year/month/day/etc.
+// ============================================================================
+
+static esp_err_t rtc_set_post_handler(httpd_req_t *req)
+{
+    char *body = NULL;
+    esp_err_t rr = read_body(req, &body, 256);
+    if (rr != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Body too large or unreadable");
+        return ESP_FAIL;
+    }
+    cJSON *root = body ? cJSON_Parse(body) : NULL;
+    free(body);
+    cJSON *dt_item = root ? cJSON_GetObjectItem(root, "datetime") : NULL;
+    if (!cJSON_IsString(dt_item)) {
+        if (root) {
+            cJSON_Delete(root);
+        }
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing 'datetime' field");
+        return ESP_FAIL;
+    }
+
+    int year, month, day, hour, minute, second;
+    int n = sscanf(dt_item->valuestring, "%d-%d-%d %d:%d:%d",
+                    &year, &month, &day, &hour, &minute, &second);
+    cJSON_Delete(root);
+    if (n != 6) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid datetime format");
+        return ESP_FAIL;
+    }
+
+    cJSON *params = cJSON_CreateObject();
+    cJSON_AddNumberToObject(params, "year", year);
+    cJSON_AddNumberToObject(params, "month", month);
+    cJSON_AddNumberToObject(params, "day", day);
+    cJSON_AddNumberToObject(params, "hour", hour);
+    cJSON_AddNumberToObject(params, "minute", minute);
+    cJSON_AddNumberToObject(params, "second", second);
+
+    char *cmd_line = build_cmd_line("set_rtc", params);
+    return send_uart_response_as_http(req, cmd_line, false);
+}
 
 // ============================================================================
 // /api/devices/* — the ieee address lives in the URL, but CLCode01's serial
@@ -270,12 +320,71 @@ static esp_err_t device_delete_handler(httpd_req_t *req)
 #define RULES_DIRECT_LINE_BUDGET (GW_REMOTE_LINE_BUF_SIZE - 100)
 #define RULES_CHUNK_SIZE 512
 
-static esp_err_t send_simple_cmd(const char *cmd, cJSON *params, char **out_response)
+static esp_err_t send_simple_cmd(const char *cmd, cJSON *params, char **out_response, int timeout_ms)
 {
     char *cmd_line = build_cmd_line(cmd, params);
-    esp_err_t ret = uart_manager_send_command(cmd_line, strlen(cmd_line), out_response, GW_CMD_TIMEOUT_MS);
+    esp_err_t ret = uart_manager_send_command(cmd_line, strlen(cmd_line), out_response, timeout_ms);
     free(cmd_line);
     return ret;
+}
+
+// A large config import re-creates every device in NVS on the CLCode01
+// side, so the commit can legitimately take longer than the default
+// timeout the bigger the payload is (mirrors tools/usb_proxy/proxy.py's
+// timeout_for_commit()).
+static int commit_timeout_ms(size_t size_bytes)
+{
+    int scaled = 5000 + (int)(size_bytes / 2);
+    return scaled > GW_CMD_TIMEOUT_MS ? scaled : GW_CMD_TIMEOUT_MS;
+}
+
+// Uploads text to CLCode01 via upload_begin/upload_chunk*/upload_commit
+// (CLCode01/main/ble_handlers.c) instead of one command line, for payloads
+// too big for the remote line buffer. On ESP_OK, *out_response is
+// upload_commit's response (caller frees).
+static esp_err_t upload_text_chunked(const char *target, const char *text, size_t text_len, char **out_response)
+{
+    *out_response = NULL;
+    char *response = NULL;
+
+    cJSON *begin_params = cJSON_CreateObject();
+    cJSON_AddStringToObject(begin_params, "target", target);
+    cJSON_AddNumberToObject(begin_params, "size", (double)text_len);
+    esp_err_t ret = send_simple_cmd("upload_begin", begin_params, &response, GW_CMD_TIMEOUT_MS);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    free(response);
+    response = NULL;
+
+    size_t offset = 0;
+    while (offset < text_len) {
+        size_t chunk = text_len - offset;
+        if (chunk > RULES_CHUNK_SIZE) {
+            chunk = RULES_CHUNK_SIZE;
+        }
+        char *piece = malloc(chunk + 1);
+        memcpy(piece, text + offset, chunk);
+        piece[chunk] = '\0';
+        cJSON *chunk_params = cJSON_CreateObject();
+        cJSON_AddStringToObject(chunk_params, "data", piece);
+        free(piece);
+
+        ret = send_simple_cmd("upload_chunk", chunk_params, &response, GW_CMD_TIMEOUT_MS);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+        free(response);
+        response = NULL;
+        offset += chunk;
+    }
+
+    ret = send_simple_cmd("upload_commit", NULL, &response, commit_timeout_ms(text_len));
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    *out_response = response;
+    return ESP_OK;
 }
 
 // script.js's saveRules() only checks `data.ok || data.success` for the
@@ -295,6 +404,17 @@ static void translate_rules_response(cJSON *resp)
         if (cJSON_IsString(msg)) {
             cJSON_AddStringToObject(resp, "error", msg->valuestring);
         }
+    }
+}
+
+// Mirrors tools/usb_proxy/proxy.py's normalize_response(): the config-tools
+// panel (gw_web/gw_config_tools.js, ported from that same tool) checks
+// data.success rather than data.status.
+static void add_success_mirror(cJSON *resp)
+{
+    cJSON *status = cJSON_GetObjectItem(resp, "status");
+    if (cJSON_IsString(status)) {
+        cJSON_AddBoolToObject(resp, "success", strcmp(status->valuestring, "ok") == 0);
     }
 }
 
@@ -337,41 +457,7 @@ static esp_err_t rules_post_handler(httpd_req_t *req)
     } else {
         free(direct_line);
         ESP_LOGI(TAG, "Rules text too large for one line (%u bytes), using chunked upload", (unsigned)text_len);
-
-        cJSON *begin_params = cJSON_CreateObject();
-        cJSON_AddStringToObject(begin_params, "target", "rules");
-        cJSON_AddNumberToObject(begin_params, "size", (double)text_len);
-        ret = send_simple_cmd("upload_begin", begin_params, &response);
-
-        if (ret == ESP_OK) {
-            free(response);
-            response = NULL;
-            size_t offset = 0;
-            while (offset < text_len) {
-                size_t chunk = text_len - offset;
-                if (chunk > RULES_CHUNK_SIZE) {
-                    chunk = RULES_CHUNK_SIZE;
-                }
-                char *piece = malloc(chunk + 1);
-                memcpy(piece, text + offset, chunk);
-                piece[chunk] = '\0';
-                cJSON *chunk_params = cJSON_CreateObject();
-                cJSON_AddStringToObject(chunk_params, "data", piece);
-                free(piece);
-
-                ret = send_simple_cmd("upload_chunk", chunk_params, &response);
-                if (ret != ESP_OK) {
-                    break;
-                }
-                free(response);
-                response = NULL;
-                offset += chunk;
-            }
-        }
-
-        if (ret == ESP_OK) {
-            ret = send_simple_cmd("upload_commit", NULL, &response);
-        }
+        ret = upload_text_chunked("rules", text, text_len, &response);
     }
 
     free(text);
@@ -395,6 +481,129 @@ static esp_err_t rules_post_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
     translate_rules_response(resp_json);
+    char *out = cJSON_PrintUnformatted(resp_json);
+    cJSON_Delete(resp_json);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, out);
+    free(out);
+    return ESP_OK;
+}
+
+// ============================================================================
+// GET/POST /api/gw/rules.txt, /api/gw/config.json — config backup/restore
+// as downloadable/uploadable files, ported from the standalone
+// tools/usb_proxy/proxy.py "Config tools" panel (which only worked when
+// running that separate Python script on a PC over USB). Same underlying
+// CLCode01 commands (get_rules, export_config, upload_begin/chunk/commit —
+// see CLCode01/main/ble_handlers.c), just reachable over WiFi now instead
+// of requiring a PC tethered by USB.
+// ============================================================================
+
+static esp_err_t gw_rules_txt_get_handler(httpd_req_t *req)
+{
+    char *response = NULL;
+    esp_err_t ret = send_simple_cmd("get_rules", NULL, &response, GW_CMD_TIMEOUT_MS);
+    if (ret != ESP_OK || !response) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "UART link error");
+        return ESP_FAIL;
+    }
+    cJSON *resp_json = cJSON_Parse(response);
+    free(response);
+    cJSON *text_item = resp_json ? cJSON_GetObjectItem(resp_json, "text") : NULL;
+    const char *text = cJSON_IsString(text_item) ? text_item->valuestring : "";
+
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"rules.txt\"");
+    httpd_resp_sendstr(req, text);
+    if (resp_json) {
+        cJSON_Delete(resp_json);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t gw_rules_txt_post_handler(httpd_req_t *req)
+{
+    char *body = NULL;
+    esp_err_t rr = read_body(req, &body, 8192);
+    if (rr != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Body too large or unreadable");
+        return ESP_FAIL;
+    }
+    size_t len = body ? strlen(body) : 0;
+    char *response = NULL;
+    esp_err_t ret = upload_text_chunked("rules", body ? body : "", len, &response);
+    free(body);
+
+    if (ret == ESP_ERR_TIMEOUT) {
+        httpd_resp_set_status(req, "504 Gateway Timeout");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"success\":false,\"message\":\"Timeout waiting for CLCode01\"}");
+        return ESP_OK;
+    }
+    if (ret != ESP_OK || !response) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "UART link error");
+        return ESP_FAIL;
+    }
+    cJSON *resp_json = cJSON_Parse(response);
+    free(response);
+    if (!resp_json) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Malformed response from CLCode01");
+        return ESP_FAIL;
+    }
+    add_success_mirror(resp_json);
+    char *out = cJSON_PrintUnformatted(resp_json);
+    cJSON_Delete(resp_json);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, out);
+    free(out);
+    return ESP_OK;
+}
+
+static esp_err_t gw_config_json_get_handler(httpd_req_t *req)
+{
+    char *response = NULL;
+    esp_err_t ret = send_simple_cmd("export_config", NULL, &response, GW_CMD_TIMEOUT_MS);
+    if (ret != ESP_OK || !response) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "UART link error");
+        return ESP_FAIL;
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"config.json\"");
+    httpd_resp_sendstr(req, response);
+    free(response);
+    return ESP_OK;
+}
+
+static esp_err_t gw_config_json_post_handler(httpd_req_t *req)
+{
+    char *body = NULL;
+    esp_err_t rr = read_body(req, &body, 32768);
+    if (rr != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Body too large or unreadable");
+        return ESP_FAIL;
+    }
+    size_t len = body ? strlen(body) : 0;
+    char *response = NULL;
+    esp_err_t ret = upload_text_chunked("config", body ? body : "", len, &response);
+    free(body);
+
+    if (ret == ESP_ERR_TIMEOUT) {
+        httpd_resp_set_status(req, "504 Gateway Timeout");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"success\":false,\"message\":\"Timeout waiting for CLCode01\"}");
+        return ESP_OK;
+    }
+    if (ret != ESP_OK || !response) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "UART link error");
+        return ESP_FAIL;
+    }
+    cJSON *resp_json = cJSON_Parse(response);
+    free(response);
+    if (!resp_json) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Malformed response from CLCode01");
+        return ESP_FAIL;
+    }
+    add_success_mirror(resp_json);
     char *out = cJSON_PrintUnformatted(resp_json);
     cJSON_Delete(resp_json);
     httpd_resp_set_type(req, "application/json");
@@ -513,7 +722,10 @@ static esp_err_t static_file_get_handler(httpd_req_t *req)
     // is meaningless here; __usbProxy is the flag the UI already uses for
     // exactly this "reachable over a non-WiFi transport" case.
     if (strcmp(path, "/spiffs/index.html") == 0) {
-        static const char *inject = "<script>window.__usbProxy = true;</script>\n";
+        static const char *inject =
+            "<script>window.__usbProxy = true;</script>\n"
+            "<script src=\"/gw_status.js\"></script>\n"
+            "<script src=\"/gw_config_tools.js\"></script>\n";
         httpd_resp_send_chunk(req, inject, strlen(inject));
     }
 
@@ -532,6 +744,41 @@ static esp_err_t static_file_get_handler(httpd_req_t *req)
 }
 
 // ============================================================================
+// GET /api/gw/link-status — gateway-local, not proxied to CLCode01. Just
+// reads the cached wiring-check result from link_health.c; never touches
+// the UART itself.
+// ============================================================================
+
+static esp_err_t gw_link_status_get_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, link_health_is_ok() ? "{\"ok\":true}" : "{\"ok\":false}");
+    return ESP_OK;
+}
+
+// ============================================================================
+// GET/POST /api/gw/oled — gateway-local OLED on/off toggle, mirrors the
+// physical button (oled_button.c). GET reports the current state, POST
+// flips it. Neither touches the UART/CLCode01.
+// ============================================================================
+
+static esp_err_t gw_oled_get_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, oled_display_is_on() ? "{\"on\":true}" : "{\"on\":false}");
+    return ESP_OK;
+}
+
+static esp_err_t gw_oled_post_handler(httpd_req_t *req)
+{
+    bool new_state = !oled_display_is_on();
+    oled_display_set_power(new_state);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, new_state ? "{\"on\":true}" : "{\"on\":false}");
+    return ESP_OK;
+}
+
+// ============================================================================
 // Startup
 // ============================================================================
 
@@ -544,7 +791,7 @@ esp_err_t http_server_start(void)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.uri_match_fn = httpd_uri_match_wildcard;
-    config.max_uri_handlers = 28;
+    config.max_uri_handlers = 36;
     config.stack_size = 8192;
 
     httpd_handle_t server = NULL;
@@ -567,6 +814,9 @@ esp_err_t http_server_start(void)
     httpd_uri_t rules_post_uri = { .uri = "/api/rules", .method = HTTP_POST, .handler = rules_post_handler };
     httpd_register_uri_handler(server, &rules_post_uri);
 
+    httpd_uri_t rtc_set_uri = { .uri = "/api/rtc/set", .method = HTTP_POST, .handler = rtc_set_post_handler };
+    httpd_register_uri_handler(server, &rtc_set_uri);
+
     httpd_uri_t logs_live_uri = { .uri = "/api/logs/live", .method = HTTP_GET, .handler = logs_live_get_handler };
     httpd_register_uri_handler(server, &logs_live_uri);
 
@@ -581,6 +831,27 @@ esp_err_t http_server_start(void)
 
     httpd_uri_t dev_delete_uri = { .uri = "/api/devices/*", .method = HTTP_DELETE, .handler = device_delete_handler };
     httpd_register_uri_handler(server, &dev_delete_uri);
+
+    httpd_uri_t gw_link_status_uri = { .uri = "/api/gw/link-status", .method = HTTP_GET, .handler = gw_link_status_get_handler };
+    httpd_register_uri_handler(server, &gw_link_status_uri);
+
+    httpd_uri_t gw_oled_get_uri = { .uri = "/api/gw/oled", .method = HTTP_GET, .handler = gw_oled_get_handler };
+    httpd_register_uri_handler(server, &gw_oled_get_uri);
+
+    httpd_uri_t gw_oled_post_uri = { .uri = "/api/gw/oled", .method = HTTP_POST, .handler = gw_oled_post_handler };
+    httpd_register_uri_handler(server, &gw_oled_post_uri);
+
+    httpd_uri_t gw_rules_txt_get_uri = { .uri = "/api/gw/rules.txt", .method = HTTP_GET, .handler = gw_rules_txt_get_handler };
+    httpd_register_uri_handler(server, &gw_rules_txt_get_uri);
+
+    httpd_uri_t gw_rules_txt_post_uri = { .uri = "/api/gw/rules.txt", .method = HTTP_POST, .handler = gw_rules_txt_post_handler };
+    httpd_register_uri_handler(server, &gw_rules_txt_post_uri);
+
+    httpd_uri_t gw_config_json_get_uri = { .uri = "/api/gw/config.json", .method = HTTP_GET, .handler = gw_config_json_get_handler };
+    httpd_register_uri_handler(server, &gw_config_json_get_uri);
+
+    httpd_uri_t gw_config_json_post_uri = { .uri = "/api/gw/config.json", .method = HTTP_POST, .handler = gw_config_json_post_handler };
+    httpd_register_uri_handler(server, &gw_config_json_post_uri);
 
     // Catch-all static file server, registered last so every /api/* route
     // above takes priority over it.

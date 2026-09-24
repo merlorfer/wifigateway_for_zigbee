@@ -1,3 +1,3 @@
-# Target: ESP32-C6 (current gateway hardware)
+# Target: ESP32-C6 (earlier gateway hardware, no display)
 CONFIG_IDF_TARGET="esp32c6"
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y

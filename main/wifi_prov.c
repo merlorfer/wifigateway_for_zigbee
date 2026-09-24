@@ -1,10 +1,12 @@
 #include "wifi_prov.h"
+#include "oled_display.h"
 #include "sdkconfig.h"
 
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_http_server.h"
+#include "esp_netif.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
@@ -140,6 +142,7 @@ static void start_setup_ap(void)
     ESP_ERROR_CHECK(esp_wifi_start());
 
     ESP_LOGI(TAG, "Setup AP started: SSID='%s' (open), IP 192.168.4.1", CONFIG_GW_AP_SSID);
+    oled_display_show("Setup mode", CONFIG_GW_AP_SSID);
 
     httpd_config_t http_cfg = HTTPD_DEFAULT_CONFIG();
     httpd_handle_t server = NULL;
@@ -170,6 +173,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         s_retry_count = 0;
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)data;
+        char ip_str[16];
+        esp_ip4addr_ntoa(&event->ip_info.ip, ip_str, sizeof(ip_str));
+        oled_display_show("WiFi Gateway", ip_str);
         xEventGroupSetBits(s_wifi_event_group, STA_CONNECTED_BIT);
     }
 }

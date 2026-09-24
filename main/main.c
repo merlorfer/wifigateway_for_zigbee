@@ -1,6 +1,9 @@
 #include "uart_manager.h"
 #include "wifi_prov.h"
 #include "http_server.h"
+#include "oled_display.h"
+#include "oled_button.h"
+#include "link_health.h"
 
 #include "nvs_flash.h"
 #include "esp_netif.h"
@@ -24,6 +27,18 @@ void app_main(void)
     // Start listening on the CLCode01 link first, so log lines aren't lost
     // while WiFi comes up (or while sitting in the setup AP).
     ESP_ERROR_CHECK(uart_manager_init());
+
+    // Optional (CONFIG_GW_OLED_ENABLED) status display. A wiring/hardware
+    // problem here must never take down the actual gateway, so only log it.
+    if (oled_display_init() != ESP_OK) {
+        ESP_LOGW(TAG, "OLED display init failed, continuing without it");
+    }
+    oled_display_show("WiFi Gateway", "Starting...");
+    oled_button_start();
+
+    // Wiring/bring-up check: retries until CLCode01 answers once, then
+    // stops (not a runtime monitor — see main/link_health.c).
+    link_health_start();
 
     // Blocks forever in AP setup mode (device reboots once credentials are
     // submitted); only returns once STA is actually connected.

@@ -1,3 +1,13 @@
-# Target: ESP32-C3 (possible future gateway hardware)
+# Target: ESP32-C3 with built-in 0.42" SSD1306 OLED (current gateway hardware)
 CONFIG_IDF_TARGET="esp32c3"
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_GW_OLED_ENABLED=y
+
+# This board's OLED is wired to GPIO5(SDA)/GPIO6(SCL), not the generic
+# GPIO8/9 default (confirmed by I2C NACK on 8/9 during hardware bring-up).
+CONFIG_GW_OLED_SDA_GPIO=5
+CONFIG_GW_OLED_SCL_GPIO=6
+
+# GW_UART_RX_GPIO's generic default (5) would collide with the OLED SDA pin
+# above on this board, so the CLCode01 link is moved off it here.
+CONFIG_GW_UART_RX_GPIO=7

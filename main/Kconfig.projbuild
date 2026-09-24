@@ -41,3 +41,48 @@ menu "WiFi Gateway Configuration"
         default 30
 
 endmenu
+
+menu "OLED Display (optional)"
+
+    config GW_OLED_ENABLED
+        bool "Enable onboard SSD1306 OLED status display"
+        default n
+        help
+            For gateway builds on an ESP32-C3 board with a built-in 0.42"
+            72x40 SSD1306 OLED (the common AliExpress "ESP32-C3 0.42 OLED"
+            module). Shows the setup-mode SSID or the current STA IP
+            address. Leave off for boards without a display — the driver
+            compiles out to nothing.
+
+    config GW_OLED_SDA_GPIO
+        int "OLED I2C SDA GPIO"
+        depends on GW_OLED_ENABLED
+        default 8
+        help
+            Some batches of this board wire SDA to GPIO5 instead — if the
+            screen stays blank, try that first.
+
+    config GW_OLED_SCL_GPIO
+        int "OLED I2C SCL GPIO"
+        depends on GW_OLED_ENABLED
+        default 9
+        help
+            Alternate wiring on some board batches: GPIO6.
+
+    config GW_OLED_I2C_ADDR
+        hex "OLED I2C address"
+        depends on GW_OLED_ENABLED
+        default 0x3C
+
+    config GW_OLED_BUTTON_GPIO
+        int "GPIO for the physical OLED on/off toggle button (active-low)"
+        depends on GW_OLED_ENABLED
+        default 9
+        help
+            Defaults to GPIO9, the ESP32-C3 SuperMini's BOOT button. Reusing
+            it as a plain input after boot is safe — its strapping function
+            only matters during the reset/power-on sampling window. Wired
+            to pull the pin to GND when pressed; the internal pull-up is
+            enabled in software, no external resistor needed.
+
+endmenu
