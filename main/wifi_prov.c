@@ -15,6 +15,7 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <ctype.h>
 
 static const char *TAG = "WIFI_PROV";
@@ -75,6 +76,77 @@ static esp_err_t setup_get_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+// Context for probe_event_handler, passed through esp_event_handler_instance_register's
+// arg parameter rather than module-level statics, since this runs from a
+// different call site (the /save handler, while still in AP mode) than
+// wifi_event_handler/try_connect_sta's normal boot-time STA connect below.
+typedef struct {
+    EventGroupHandle_t event_group;
+    int retry_count;
+    char ip_str[16];
+} probe_ctx_t;
+
+static void probe_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    probe_ctx_t *ctx = (probe_ctx_t *)arg;
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (ctx->retry_count < STA_MAX_RETRY) {
+            ctx->retry_count++;
+            esp_wifi_connect();
+        } else {
+            xEventGroupSetBits(ctx->event_group, STA_FAILED_BIT);
+        }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)data;
+        esp_ip4addr_ntoa(&event->ip_info.ip, ctx->ip_str, sizeof(ctx->ip_str));
+        xEventGroupSetBits(ctx->event_group, STA_CONNECTED_BIT);
+    }
+}
+
+// Tries the given credentials over STA while the setup AP is still running
+// (WIFI_MODE_APSTA), so the /save response page can show the real IP address
+// before the device reboots into STA-only mode — rather than the user having
+// to guess it or go find the OLED. Blocks the HTTP handler for up to
+// GW_STA_CONNECT_TIMEOUT_SEC; harmless since nothing else needs the AP's
+// single httpd worker during setup.
+static bool probe_sta_while_ap(const char *ssid, const char *pass, char *ip_out, size_t ip_out_len)
+{
+    esp_netif_create_default_wifi_sta();
+    if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK) {
+        return false;
+    }
+
+    probe_ctx_t ctx = { .event_group = xEventGroupCreate() };
+
+    esp_event_handler_instance_t wifi_handler, ip_handler;
+    esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &probe_event_handler, &ctx, &wifi_handler);
+    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &probe_event_handler, &ctx, &ip_handler);
+
+    wifi_config_t sta_cfg = { 0 };
+    strncpy((char *)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid) - 1);
+    strncpy((char *)sta_cfg.sta.password, pass, sizeof(sta_cfg.sta.password) - 1);
+    sta_cfg.sta.threshold.authmode = pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+    esp_wifi_connect();
+
+    ESP_LOGI(TAG, "Probing SSID '%s' while setup AP is up (timeout %ds)...", ssid, CONFIG_GW_STA_CONNECT_TIMEOUT_SEC);
+    EventBits_t bits = xEventGroupWaitBits(ctx.event_group,
+                                            STA_CONNECTED_BIT | STA_FAILED_BIT,
+                                            pdFALSE, pdFALSE,
+                                            pdMS_TO_TICKS(CONFIG_GW_STA_CONNECT_TIMEOUT_SEC * 1000));
+
+    esp_event_handler_instance_unregister(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, wifi_handler);
+    esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_handler);
+    vEventGroupDelete(ctx.event_group);
+
+    if (bits & STA_CONNECTED_BIT) {
+        strncpy(ip_out, ctx.ip_str, ip_out_len - 1);
+        ip_out[ip_out_len - 1] = '\0';
+        return true;
+    }
+    return false;
+}
+
 static esp_err_t setup_save_handler(httpd_req_t *req)
 {
     char buf[256];
@@ -111,10 +183,27 @@ static esp_err_t setup_save_handler(httpd_req_t *req)
         nvs_close(h);
     }
 
+    char ip_str[16] = {0};
+    bool got_ip = probe_sta_while_ap(ssid, pass, ip_str, sizeof(ip_str));
+
     httpd_resp_set_type(req, "text/html");
-    httpd_resp_sendstr(req,
-        "<!DOCTYPE html><html><body><p>Saved. Rebooting and connecting to "
-        "the network now&hellip;</p></body></html>");
+    if (got_ip) {
+        char page[640];
+        snprintf(page, sizeof(page),
+            "<!DOCTYPE html><html><body><p>Saved and connected successfully.</p>"
+            "<p>New address: <a href=\"http://%s\">http://%s</a></p>"
+            "<p>The device is rebooting into that mode now &mdash; this address "
+            "should stay the same afterwards, but check the OLED display to "
+            "confirm.</p></body></html>",
+            ip_str, ip_str);
+        httpd_resp_sendstr(req, page);
+    } else {
+        httpd_resp_sendstr(req,
+            "<!DOCTYPE html><html><body><p>Saved, but could not connect to that "
+            "network (wrong password?). The device will reboot and try again; "
+            "if it still can't connect, it will fall back to this setup page.</p>"
+            "</body></html>");
+    }
 
     xTaskCreate(restart_task, "wifi_restart", 2048, NULL, 5, NULL);
     return ESP_OK;
