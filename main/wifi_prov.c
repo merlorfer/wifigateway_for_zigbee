@@ -158,25 +158,21 @@ static void start_sta_attempt(const char *ssid, const char *pass)
     s_prov_ip[0] = '\0';
     s_prov_state = PROV_CONNECTING;
 
-    // try_connect_sta() may already have created this netif earlier in the
-    // boot; creating it a second time trips an assert inside the IDF
-    // (duplicate if_key), so only create it if it isn't there.
-    if (esp_netif_get_handle_from_ifkey("WIFI_STA_DEF") == NULL) {
-        esp_netif_create_default_wifi_sta();
-    }
-    if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK) {
-        s_prov_state = PROV_FAILED;
-        return;
-    }
-
+    // No netif creation or mode switch here: start_setup_ap() already brought
+    // the radio up in APSTA mode with both netifs in place, so this only has
+    // to configure and start the STA side.
     wifi_config_t sta_cfg = { 0 };
     strncpy((char *)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid) - 1);
     strncpy((char *)sta_cfg.sta.password, pass, sizeof(sta_cfg.sta.password) - 1);
     sta_cfg.sta.threshold.authmode = pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
-    esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+    esp_err_t e1 = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
     esp_wifi_disconnect(); // harmless if idle; stops a previous attempt on retry
-    esp_wifi_connect();
-    ESP_LOGI(TAG, "Setup: trying SSID '%s' while the setup AP stays up", ssid);
+    esp_err_t e2 = esp_wifi_connect();
+    ESP_LOGI(TAG, "Setup: trying SSID '%s' while the setup AP stays up (set_config=%s, connect=%s)",
+             ssid, esp_err_to_name(e1), esp_err_to_name(e2));
+    if (e1 != ESP_OK || e2 != ESP_OK) {
+        s_prov_state = PROV_FAILED;
+    }
 }
 
 static esp_err_t setup_status_handler(httpd_req_t *req)
@@ -261,6 +257,8 @@ static esp_err_t setup_save_handler(httpd_req_t *req)
         gw_identity_set(name); // truncates to GW_IDENTITY_MAX_LEN itself
     }
 
+    ESP_LOGI(TAG, "Setup: /save received (ssid='%s', name='%s')", ssid, name);
+
     // Respond first, then connect: the AP is about to move channels, which
     // would otherwise cut this very response off mid-flight.
     httpd_resp_set_type(req, "text/html");
@@ -273,6 +271,14 @@ static esp_err_t setup_save_handler(httpd_req_t *req)
 static void start_setup_ap(void)
 {
     esp_netif_create_default_wifi_ap();
+    // The STA netif is created up front as well, and the radio runs in APSTA
+    // mode from the start, so /save only has to configure and start the STA
+    // side — no netif creation or mode switch under connected clients. (If
+    // try_connect_sta() ran earlier in this boot it destroyed its own STA
+    // netif on failure, so this is a fresh one either way.)
+    if (esp_netif_get_handle_from_ifkey("WIFI_STA_DEF") == NULL) {
+        esp_netif_create_default_wifi_sta();
+    }
 
     wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
@@ -287,8 +293,12 @@ static void start_setup_ap(void)
     };
     strncpy((char *)ap_cfg.ap.ssid, CONFIG_GW_AP_SSID, sizeof(ap_cfg.ap.ssid) - 1);
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
+    // 20 MHz instead of the default 40: the laptop joining GW_Setup was
+    // dropping and rejoining every few seconds ("bgn, 40U" joins), which
+    // is a common symptom of ESP32 soft-APs with 40 MHz enabled.
+    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20));
     ESP_ERROR_CHECK(esp_wifi_start());
 
     ESP_LOGI(TAG, "Setup AP started: SSID='%s' (open), IP 192.168.4.1", CONFIG_GW_AP_SSID);
