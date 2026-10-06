@@ -1,5 +1,6 @@
 #include "wifi_prov.h"
 #include "oled_display.h"
+#include "gw_identity.h"
 #include "sdkconfig.h"
 
 #include "esp_wifi.h"
@@ -31,20 +32,40 @@ static EventGroupHandle_t s_wifi_event_group;
 static int s_retry_count;
 #define STA_MAX_RETRY 5
 
-static const char *SETUP_PAGE =
+static const char *SETUP_PAGE_FMT =
     "<!DOCTYPE html><html><head><meta charset='utf-8'>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
     "<title>WiFi Gateway setup</title>"
     "<style>body{font-family:sans-serif;max-width:400px;margin:40px auto;padding:0 16px}"
-    "input{width:100%;box-sizing:border-box;padding:8px;margin:6px 0 16px;font-size:1rem}"
-    "button{width:100%;padding:10px;font-size:1rem}</style></head><body>"
+    "input{width:100%%;box-sizing:border-box;padding:8px;margin:6px 0 16px;font-size:1rem}"
+    "button{width:100%%;padding:10px;font-size:1rem}</style></head><body>"
     "<h2>WiFi Gateway setup</h2>"
     "<p>Enter the home WiFi network this gateway should join.</p>"
     "<form method='POST' action='/save'>"
+    "<label>Gateway name</label>"
+    "<input name='name' maxlength='%d' value=\"%s\" placeholder='e.g. Workshop Gateway'>"
     "<label>SSID</label><input name='ssid' required maxlength='32'>"
     "<label>Password</label><input name='pass' type='password' maxlength='64'>"
     "<button type='submit'>Save &amp; reboot</button>"
     "</form></body></html>";
+
+// Minimal HTML-attribute escaping for the identity name, which the user
+// themselves set (via this same form or the main web UI) — defensive
+// rather than a real trust boundary, but cheap enough to just do.
+static void html_escape_attr(const char *src, char *dst, size_t dst_size)
+{
+    size_t di = 0;
+    for (; *src && di + 6 < dst_size; src++) {
+        switch (*src) {
+            case '&':  di += (size_t)snprintf(dst + di, dst_size - di, "&amp;");  break;
+            case '"':  di += (size_t)snprintf(dst + di, dst_size - di, "&quot;"); break;
+            case '<':  di += (size_t)snprintf(dst + di, dst_size - di, "&lt;");   break;
+            case '>':  di += (size_t)snprintf(dst + di, dst_size - di, "&gt;");   break;
+            default:   dst[di++] = *src; break;
+        }
+    }
+    dst[di] = '\0';
+}
 
 static void urldecode(char *dst, const char *src)
 {
@@ -71,8 +92,16 @@ static void restart_task(void *arg)
 
 static esp_err_t setup_get_handler(httpd_req_t *req)
 {
+    char name[GW_IDENTITY_MAX_LEN + 1];
+    gw_identity_get(name, sizeof(name));
+    char name_esc[GW_IDENTITY_MAX_LEN * 6 + 1];
+    html_escape_attr(name, name_esc, sizeof(name_esc));
+
+    char page[1024];
+    snprintf(page, sizeof(page), SETUP_PAGE_FMT, GW_IDENTITY_MAX_LEN, name_esc);
+
     httpd_resp_set_type(req, "text/html");
-    httpd_resp_sendstr(req, SETUP_PAGE);
+    httpd_resp_sendstr(req, page);
     return ESP_OK;
 }
 
@@ -149,7 +178,9 @@ static bool probe_sta_while_ap(const char *ssid, const char *pass, char *ip_out,
 
 static esp_err_t setup_save_handler(httpd_req_t *req)
 {
-    char buf[256];
+    // Worst-case percent-encoding is 3x the field's own maxlength; sized
+    // for name(32)+ssid(32)+pass(64) plus field names/separators.
+    char buf[512];
     int total = req->content_len < (int)sizeof(buf) - 1 ? req->content_len : (int)sizeof(buf) - 1;
     int received = 0;
     while (received < total) {
@@ -162,12 +193,14 @@ static esp_err_t setup_save_handler(httpd_req_t *req)
     }
     buf[received] = '\0';
 
-    char ssid_raw[64] = {0}, pass_raw[128] = {0};
-    char ssid[33] = {0}, pass[65] = {0};
+    char ssid_raw[64] = {0}, pass_raw[128] = {0}, name_raw[96] = {0};
+    char ssid[33] = {0}, pass[65] = {0}, name[GW_IDENTITY_MAX_LEN * 3 + 1] = {0};
     httpd_query_key_value(buf, "ssid", ssid_raw, sizeof(ssid_raw));
     httpd_query_key_value(buf, "pass", pass_raw, sizeof(pass_raw));
+    httpd_query_key_value(buf, "name", name_raw, sizeof(name_raw));
     urldecode(ssid, ssid_raw);
     urldecode(pass, pass_raw);
+    urldecode(name, name_raw);
 
     if (ssid[0] == '\0') {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing SSID");
@@ -181,6 +214,9 @@ static esp_err_t setup_save_handler(httpd_req_t *req)
         nvs_set_str(h, NVS_KEY_PASS, pass);
         nvs_commit(h);
         nvs_close(h);
+    }
+    if (name[0] != '\0') {
+        gw_identity_set(name); // truncates to GW_IDENTITY_MAX_LEN itself
     }
 
     char ip_str[16] = {0};

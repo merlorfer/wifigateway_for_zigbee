@@ -8,6 +8,7 @@ idf_component_register(
          "http_server.c"
          "link_health.c"
          "oled_button.c"
+         "gw_identity.c"
     INCLUDE_DIRS "."
     REQUIRES nvs_flash
              esp_wifi

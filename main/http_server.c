@@ -2,6 +2,7 @@
 #include "uart_manager.h"
 #include "link_health.h"
 #include "oled_display.h"
+#include "gw_identity.h"
 #include "common.h"
 
 #include "esp_http_server.h"
@@ -826,6 +827,61 @@ static esp_err_t gw_serial_log_get_handler(httpd_req_t *req)
 }
 
 // ============================================================================
+// GET/POST /api/gw/identity — gateway-local, not proxied to CLCode01. A
+// user-settable label (NVS-backed, gw_identity.c) so the web UI can show
+// which physical gateway a given tab/window belongs to when several are
+// open at once. Defaults to a MAC-derived name until explicitly set.
+// ============================================================================
+
+static esp_err_t gw_identity_get_handler(httpd_req_t *req)
+{
+    char name[GW_IDENTITY_MAX_LEN + 1];
+    gw_identity_get(name, sizeof(name));
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "name", name);
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, out);
+    free(out);
+    return ESP_OK;
+}
+
+static esp_err_t gw_identity_post_handler(httpd_req_t *req)
+{
+    char *body = NULL;
+    esp_err_t rr = read_body(req, &body, 256);
+    if (rr != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Body too large or unreadable");
+        return ESP_FAIL;
+    }
+    cJSON *root = body ? cJSON_Parse(body) : NULL;
+    free(body);
+    cJSON *name_item = root ? cJSON_GetObjectItem(root, "name") : NULL;
+    if (!cJSON_IsString(name_item)) {
+        if (root) {
+            cJSON_Delete(root);
+        }
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing 'name' field");
+        return ESP_FAIL;
+    }
+    gw_identity_set(name_item->valuestring);
+    cJSON_Delete(root);
+
+    char name[GW_IDENTITY_MAX_LEN + 1];
+    gw_identity_get(name, sizeof(name));
+    cJSON *resp = cJSON_CreateObject();
+    cJSON_AddStringToObject(resp, "name", name);
+    char *out = cJSON_PrintUnformatted(resp);
+    cJSON_Delete(resp);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, out);
+    free(out);
+    return ESP_OK;
+}
+
+// ============================================================================
 // Startup
 // ============================================================================
 
@@ -890,6 +946,12 @@ esp_err_t http_server_start(void)
 
     httpd_uri_t gw_serial_log_uri = { .uri = "/api/gw/serial-log", .method = HTTP_GET, .handler = gw_serial_log_get_handler };
     httpd_register_uri_handler(server, &gw_serial_log_uri);
+
+    httpd_uri_t gw_identity_get_uri = { .uri = "/api/gw/identity", .method = HTTP_GET, .handler = gw_identity_get_handler };
+    httpd_register_uri_handler(server, &gw_identity_get_uri);
+
+    httpd_uri_t gw_identity_post_uri = { .uri = "/api/gw/identity", .method = HTTP_POST, .handler = gw_identity_post_handler };
+    httpd_register_uri_handler(server, &gw_identity_post_uri);
 
     httpd_uri_t gw_rules_txt_get_uri = { .uri = "/api/gw/rules.txt", .method = HTTP_GET, .handler = gw_rules_txt_get_handler };
     httpd_register_uri_handler(server, &gw_rules_txt_get_uri);
