@@ -326,19 +326,28 @@ static void start_setup_ap(void)
     }
 }
 
+// Set once the first connection succeeds. Before that, try_connect_sta()'s
+// own timeout decides when to give up and fall back to the setup AP; after
+// it, this handler stays registered for the life of the device and is the
+// only thing that brings the link back up when it drops.
+static volatile bool s_ever_connected = false;
+
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        if (s_retry_count < STA_MAX_RETRY) {
-            esp_wifi_connect();
-            s_retry_count++;
-        } else {
-            xEventGroupSetBits(s_wifi_event_group, STA_FAILED_BIT);
+        if (s_ever_connected) {
+            wifi_event_sta_disconnected_t *ev = (wifi_event_sta_disconnected_t *)data;
+            ESP_LOGW(TAG, "STA disconnected (reason %d), reconnecting...", ev ? ev->reason : -1);
+            oled_display_show("WiFi Gateway", "Reconnecting...");
         }
+        // A flaky router can fail several attempts in a row, so don't count
+        // retries here; the connect timeout in try_connect_sta() is the limit.
+        esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         s_retry_count = 0;
+        s_ever_connected = true;
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)data;
         char ip_str[16];
         esp_ip4addr_ntoa(&event->ip_info.ip, ip_str, sizeof(ip_str));
@@ -376,13 +385,14 @@ static bool try_connect_sta(const char *ssid, const char *pass)
                                             pdFALSE, pdFALSE,
                                             pdMS_TO_TICKS(CONFIG_GW_STA_CONNECT_TIMEOUT_SEC * 1000));
 
-    esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_handler);
-    esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_handler);
-
     if (bits & STA_CONNECTED_BIT) {
+        // Handlers deliberately stay registered: they handle reconnects.
         ESP_LOGI(TAG, "STA connected");
         return true;
     }
+
+    esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_handler);
+    esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_handler);
 
     ESP_LOGW(TAG, "STA connect failed/timed out, falling back to setup AP");
     esp_wifi_stop();
