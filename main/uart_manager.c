@@ -26,7 +26,9 @@ static const char *TAG = "UART_MGR";
 
 // Ring buffer of raw log lines received from CLCode01 (its ESP_LOG output,
 // relayed over the same link). Oldest lines are dropped to make room.
-#define LOG_RING_SIZE   8192
+// Size is public (uart_manager.h) so HTTP handlers can size their read
+// buffer to match exactly.
+#define LOG_RING_SIZE   UART_MANAGER_LOG_RING_SIZE
 
 static SemaphoreHandle_t s_cmd_mutex;    // serializes send_command callers
 static QueueHandle_t s_response_queue;   // holds a single malloc'd char* reply

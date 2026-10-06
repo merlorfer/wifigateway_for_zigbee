@@ -7,6 +7,11 @@
 extern "C" {
 #endif
 
+// Size of the ring buffer uart_manager_get_live_log() reads from. Exposed so
+// callers (e.g. the HTTP handler serving it) can size their read buffer
+// exactly instead of guessing.
+#define UART_MANAGER_LOG_RING_SIZE 8192
+
 // Installs the UART driver on the CLCode01 link and starts the reader task
 // that splits incoming lines into command responses (">>>" prefix) and log
 // lines (everything else, i.e. CLCode01's own ESP_LOG output).

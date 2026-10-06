@@ -725,7 +725,8 @@ static esp_err_t static_file_get_handler(httpd_req_t *req)
         static const char *inject =
             "<script>window.__usbProxy = true;</script>\n"
             "<script src=\"/gw_status.js\"></script>\n"
-            "<script src=\"/gw_config_tools.js\"></script>\n";
+            "<script src=\"/gw_config_tools.js\"></script>\n"
+            "<script src=\"/gw_serial_console.js\"></script>\n";
         httpd_resp_send_chunk(req, inject, strlen(inject));
     }
 
@@ -775,6 +776,52 @@ static esp_err_t gw_oled_post_handler(httpd_req_t *req)
     oled_display_set_power(new_state);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, new_state ? "{\"on\":true}" : "{\"on\":false}");
+    return ESP_OK;
+}
+
+// ============================================================================
+// GET /api/gw/serial-log — gateway-local, not proxied to CLCode01. Returns
+// the gateway's own passively-captured copy of CLCode01's raw log output
+// (uart_manager.c's ring buffer, filled continuously by the UART reader
+// task regardless of HTTP activity). Unlike /api/logs/live (which issues a
+// fresh get_logs_live command to CLCode01, capped at its own last 50-100
+// lines — fine for an occasional BLE glance, lossy for a continuously
+// watched console), this never touches the UART and never drops lines
+// within the ring's capacity.
+// ============================================================================
+
+static esp_err_t gw_serial_log_get_handler(httpd_req_t *req)
+{
+    char *buf = malloc(UART_MANAGER_LOG_RING_SIZE + 1);
+    if (!buf) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
+        return ESP_FAIL;
+    }
+    size_t len = uart_manager_get_live_log(buf, UART_MANAGER_LOG_RING_SIZE + 1);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *arr = cJSON_CreateArray();
+    char *p = buf;
+    char *end = buf + len;
+    while (p < end) {
+        char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t line_len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (line_len > 0) {
+            char saved = p[line_len];
+            p[line_len] = '\0';
+            cJSON_AddItemToArray(arr, cJSON_CreateString(p));
+            p[line_len] = saved;
+        }
+        p += line_len + 1;
+    }
+    free(buf);
+
+    cJSON_AddItemToObject(root, "lines", arr);
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, out);
+    free(out);
     return ESP_OK;
 }
 
@@ -840,6 +887,9 @@ esp_err_t http_server_start(void)
 
     httpd_uri_t gw_oled_post_uri = { .uri = "/api/gw/oled", .method = HTTP_POST, .handler = gw_oled_post_handler };
     httpd_register_uri_handler(server, &gw_oled_post_uri);
+
+    httpd_uri_t gw_serial_log_uri = { .uri = "/api/gw/serial-log", .method = HTTP_GET, .handler = gw_serial_log_get_handler };
+    httpd_register_uri_handler(server, &gw_serial_log_uri);
 
     httpd_uri_t gw_rules_txt_get_uri = { .uri = "/api/gw/rules.txt", .method = HTTP_GET, .handler = gw_rules_txt_get_handler };
     httpd_register_uri_handler(server, &gw_rules_txt_get_uri);
