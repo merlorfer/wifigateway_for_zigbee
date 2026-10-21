@@ -9,6 +9,7 @@
 #include "esp_log.h"
 #include "esp_http_server.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
@@ -85,20 +86,133 @@ static void urldecode(char *dst, const char *src)
     *dst = '\0';
 }
 
-// arg is the delay before restarting, in ms (cast through uintptr_t).
-static void restart_task(void *arg)
+// ============================================================================
+// Setup mode (the GW_Setup soft-AP)
+//
+// State shared by the HTTP handlers, the Wi-Fi event handlers and the
+// saved-network retry task.
+// ============================================================================
+
+typedef enum { PROV_IDLE, PROV_CONNECTING, PROV_CONNECTED, PROV_FAILED } prov_state_t;
+typedef enum { OWNER_NONE, OWNER_SAVE, OWNER_RETRY } attempt_owner_t;
+
+static volatile prov_state_t s_prov_state = PROV_IDLE;
+static volatile attempt_owner_t s_attempt_owner = OWNER_NONE;
+static char s_prov_ip[16];
+static int s_prov_retry;
+
+// Credentials already saved in NVS (loaded by wifi_prov_run). The retry task
+// keeps trying these while the setup AP is up.
+static char s_saved_ssid[33];
+static char s_saved_pass[65];
+static bool s_have_saved;
+
+// Credentials submitted through /save. They are only written to NVS once
+// they have been shown to work, so a typo can't overwrite a working
+// configuration (the saved network keeps being retried in the meantime).
+static char s_pending_ssid[33];
+static char s_pending_pass[65];
+static volatile bool s_pending_valid;
+
+// Last sign of a person at the setup AP: a station joining or leaving, or a
+// request to the setup page. Pauses the saved-network retries.
+static volatile int64_t s_last_activity_us;
+static volatile bool s_client_joined;
+
+#define POST_CONNECT_RESTART_MS 30000 // after /save: leave time for the page to show the IP
+#define RETRY_RESTART_MS        2000  // after a successful saved-network retry: nobody is watching
+
+static void touch_activity(void)
 {
-    vTaskDelay(pdMS_TO_TICKS((uint32_t)(uintptr_t)arg));
+    s_last_activity_us = esp_timer_get_time();
+}
+
+static void save_credentials(const char *ssid, const char *pass)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_str(h, NVS_KEY_SSID, ssid);
+        nvs_set_str(h, NVS_KEY_PASS, pass);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+// Runs once a setup-mode connection attempt has succeeded: commits freshly
+// submitted credentials (not before, see s_pending_*), waits so the setup
+// page has time to show the address, then reboots into normal STA-only mode
+// so the regular boot path (time sync, CLCode01 sync, ...) runs in one place.
+static void finish_task(void *arg)
+{
+    uint32_t delay_ms = (uint32_t)(uintptr_t)arg;
+    if (s_pending_valid) {
+        save_credentials(s_pending_ssid, s_pending_pass);
+        s_pending_valid = false;
+        ESP_LOGI(TAG, "Setup: new network credentials saved");
+    }
+    vTaskDelay(pdMS_TO_TICKS(delay_ms));
     esp_restart();
 }
 
-static void schedule_restart(uint32_t delay_ms)
+static void prov_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
-    xTaskCreate(restart_task, "wifi_restart", 2048, (void *)(uintptr_t)delay_ms, 5, NULL);
+    if (s_prov_state != PROV_CONNECTING) {
+        return;
+    }
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (s_prov_retry < STA_MAX_RETRY) {
+            s_prov_retry++;
+            esp_wifi_connect();
+        } else {
+            s_prov_state = PROV_FAILED;
+            if (s_attempt_owner == OWNER_SAVE) {
+                s_pending_valid = false; // keep whatever was saved before
+            }
+            ESP_LOGW(TAG, "Setup: could not connect to the network");
+        }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)data;
+        esp_ip4addr_ntoa(&event->ip_info.ip, s_prov_ip, sizeof(s_prov_ip));
+        s_prov_state = PROV_CONNECTED;
+        uint32_t delay_ms = (s_attempt_owner == OWNER_SAVE) ? POST_CONNECT_RESTART_MS : RETRY_RESTART_MS;
+        ESP_LOGI(TAG, "Setup: connected, IP %s - rebooting into STA mode in %u s",
+                 s_prov_ip, (unsigned)(delay_ms / 1000));
+        oled_display_show("WiFi Gateway", s_prov_ip);
+        xTaskCreate(finish_task, "prov_finish", 3072, (void *)(uintptr_t)delay_ms, 5, NULL);
+    }
+}
+
+// Starts a background STA attempt while the setup AP stays up. start_setup_ap()
+// already brought the radio up in APSTA mode with both netifs in place, so
+// this only has to configure and start the STA side.
+static void start_sta_attempt(const char *ssid, const char *pass, attempt_owner_t owner)
+{
+    s_prov_retry = 0;
+    s_prov_ip[0] = '\0';
+    s_attempt_owner = owner;
+    s_prov_state = PROV_CONNECTING;
+
+    wifi_config_t sta_cfg = { 0 };
+    strncpy((char *)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid) - 1);
+    strncpy((char *)sta_cfg.sta.password, pass, sizeof(sta_cfg.sta.password) - 1);
+    sta_cfg.sta.threshold.authmode = pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    esp_err_t e1 = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+    esp_wifi_disconnect(); // harmless if idle; stops a previous attempt
+    esp_err_t e2 = esp_wifi_connect();
+    ESP_LOGI(TAG, "Setup: trying SSID '%s' while the setup AP stays up (set_config=%s, connect=%s)",
+             ssid, esp_err_to_name(e1), esp_err_to_name(e2));
+    if (e1 != ESP_OK || e2 != ESP_OK) {
+        s_prov_state = PROV_FAILED;
+        if (owner == OWNER_SAVE) {
+            s_pending_valid = false;
+        }
+    }
 }
 
 static esp_err_t setup_get_handler(httpd_req_t *req)
 {
+    touch_activity();
+
     char name[GW_IDENTITY_MAX_LEN + 1];
     gw_identity_get(name, sizeof(name));
     char name_esc[GW_IDENTITY_MAX_LEN * 6 + 1];
@@ -112,71 +226,10 @@ static esp_err_t setup_get_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-// While the setup AP is up, /save kicks off a background STA connection
-// attempt (WIFI_MODE_APSTA) and returns immediately; the page it returns
-// polls /status for the result. This is deliberately not a blocking
-// request/response: the soft-AP has to follow the STA onto the router's
-// channel once it associates, which drops the phone's link to GW_Setup for
-// a few seconds, so a single response held open across that would just be
-// lost. The reboot into STA-only mode is scheduled by the device itself on
-// success, so it doesn't depend on the page being able to reach it.
-typedef enum { PROV_IDLE, PROV_CONNECTING, PROV_CONNECTED, PROV_FAILED } prov_state_t;
-
-static volatile prov_state_t s_prov_state = PROV_IDLE;
-static char s_prov_ip[16];
-static int s_prov_retry;
-
-#define POST_CONNECT_RESTART_MS 30000
-
-static void prov_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
-{
-    if (s_prov_state != PROV_CONNECTING) {
-        return;
-    }
-    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        if (s_prov_retry < STA_MAX_RETRY) {
-            s_prov_retry++;
-            esp_wifi_connect();
-        } else {
-            s_prov_state = PROV_FAILED;
-            ESP_LOGW(TAG, "Setup: could not connect to the submitted network");
-        }
-    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
-        ip_event_got_ip_t *event = (ip_event_got_ip_t *)data;
-        esp_ip4addr_ntoa(&event->ip_info.ip, s_prov_ip, sizeof(s_prov_ip));
-        s_prov_state = PROV_CONNECTED;
-        ESP_LOGI(TAG, "Setup: connected, IP %s - rebooting into STA mode in %d s",
-                 s_prov_ip, POST_CONNECT_RESTART_MS / 1000);
-        oled_display_show("WiFi Gateway", s_prov_ip);
-        schedule_restart(POST_CONNECT_RESTART_MS);
-    }
-}
-
-static void start_sta_attempt(const char *ssid, const char *pass)
-{
-    s_prov_retry = 0;
-    s_prov_ip[0] = '\0';
-    s_prov_state = PROV_CONNECTING;
-
-    // No netif creation or mode switch here: start_setup_ap() already brought
-    // the radio up in APSTA mode with both netifs in place, so this only has
-    // to configure and start the STA side.
-    wifi_config_t sta_cfg = { 0 };
-    strncpy((char *)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid) - 1);
-    strncpy((char *)sta_cfg.sta.password, pass, sizeof(sta_cfg.sta.password) - 1);
-    sta_cfg.sta.threshold.authmode = pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
-    esp_err_t e1 = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
-    esp_wifi_disconnect(); // harmless if idle; stops a previous attempt on retry
-    esp_err_t e2 = esp_wifi_connect();
-    ESP_LOGI(TAG, "Setup: trying SSID '%s' while the setup AP stays up (set_config=%s, connect=%s)",
-             ssid, esp_err_to_name(e1), esp_err_to_name(e2));
-    if (e1 != ESP_OK || e2 != ESP_OK) {
-        s_prov_state = PROV_FAILED;
-    }
-}
-
 static esp_err_t setup_status_handler(httpd_req_t *req)
 {
+    touch_activity();
+
     const char *state = "idle";
     switch (s_prov_state) {
         case PROV_CONNECTING: state = "connecting"; break;
@@ -191,21 +244,26 @@ static esp_err_t setup_status_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+// /save responds immediately and the page polls /status. Not a blocking
+// request/response: the soft-AP has to follow the STA onto the router's
+// channel once it associates, which drops the phone's link to GW_Setup for a
+// few seconds, so a single response held open across that would be lost.
 static const char *SETUP_RESULT_PAGE =
     "<!DOCTYPE html><html><head><meta charset='utf-8'>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
     "<title>WiFi Gateway setup</title>"
     "<style>body{font-family:sans-serif;max-width:400px;margin:40px auto;padding:0 16px}</style>"
     "</head><body><h2>WiFi Gateway setup</h2>"
-    "<p id='s'>Saved. Connecting to the network&hellip;</p>"
+    "<p id='s'>Connecting to the network&hellip;</p>"
     "<script>"
     "var fails=0,el=document.getElementById('s');"
     "function poll(){fetch('/status').then(function(r){return r.json();}).then(function(d){"
     "fails=0;"
-    "if(d.state==='connected'){el.innerHTML='Connected. New address: <a href=\"http://'+d.ip+'\">http://'+d.ip+'</a>"
+    "if(d.state==='connected'){el.innerHTML='Connected, settings saved. New address: <a href=\"http://'+d.ip+'\">http://'+d.ip+'</a>"
     "<br><br>The device reboots into that mode in about 30 seconds. This address should stay the same "
     "afterwards, but check the OLED display to confirm.';return;}"
-    "if(d.state==='failed'){el.innerHTML='Could not connect (wrong password?). <a href=\"/\">Try again</a>';return;}"
+    "if(d.state==='failed'){el.innerHTML='Could not connect (wrong password?). Nothing was changed - any "
+    "previously saved network is kept. <a href=\"/\">Try again</a>';return;}"
     "setTimeout(poll,1500);"
     "}).catch(function(){"
     "if(++fails>20){el.textContent='Lost contact with the device. It most likely joined the network and is "
@@ -216,6 +274,8 @@ static const char *SETUP_RESULT_PAGE =
 
 static esp_err_t setup_save_handler(httpd_req_t *req)
 {
+    touch_activity();
+
     // Worst-case percent-encoding is 3x the field's own maxlength; sized
     // for name(32)+ssid(32)+pass(64) plus field names/separators.
     char buf[512];
@@ -245,27 +305,109 @@ static esp_err_t setup_save_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    nvs_handle_t h;
-    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
-    if (err == ESP_OK) {
-        nvs_set_str(h, NVS_KEY_SSID, ssid);
-        nvs_set_str(h, NVS_KEY_PASS, pass);
-        nvs_commit(h);
-        nvs_close(h);
-    }
     if (name[0] != '\0') {
         gw_identity_set(name); // truncates to GW_IDENTITY_MAX_LEN itself
     }
 
     ESP_LOGI(TAG, "Setup: /save received (ssid='%s', name='%s')", ssid, name);
 
+    // The credentials are only committed to NVS once the connection works
+    // (finish_task), so keep them in RAM until then.
+    strncpy(s_pending_ssid, ssid, sizeof(s_pending_ssid) - 1);
+    s_pending_ssid[sizeof(s_pending_ssid) - 1] = '\0';
+    strncpy(s_pending_pass, pass, sizeof(s_pending_pass) - 1);
+    s_pending_pass[sizeof(s_pending_pass) - 1] = '\0';
+    s_pending_valid = true;
+
     // Respond first, then connect: the AP is about to move channels, which
     // would otherwise cut this very response off mid-flight.
     httpd_resp_set_type(req, "text/html");
     httpd_resp_sendstr(req, SETUP_RESULT_PAGE);
 
-    start_sta_attempt(ssid, pass);
+    start_sta_attempt(ssid, pass, OWNER_SAVE);
     return ESP_OK;
+}
+
+static int ap_client_count(void)
+{
+    wifi_sta_list_t list;
+    if (esp_wifi_ap_get_sta_list(&list) != ESP_OK) {
+        return 0;
+    }
+    return list.num;
+}
+
+static void ap_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    touch_activity();
+    if (id == WIFI_EVENT_AP_STACONNECTED) {
+        s_client_joined = true;
+    }
+}
+
+// Retries are paused while somebody is on the AP, but only for as long as
+// there was a recent sign of life from them (see s_last_activity_us), so a
+// phone that auto-joined the open network and sits there can't block the
+// recovery forever.
+static bool retries_paused(void)
+{
+    if (ap_client_count() == 0) {
+        return false;
+    }
+    int64_t idle_us = esp_timer_get_time() - s_last_activity_us;
+    return idle_us < (int64_t)CONFIG_GW_SETUP_CLIENT_PAUSE_MIN * 60 * 1000000;
+}
+
+// With saved credentials, a failed boot-time connect (typically a router that
+// is still starting after a power cut) must not leave the device stuck in
+// setup mode. While the setup AP is up this keeps retrying the saved
+// network, but steps aside whenever someone is using the AP — they may be
+// moving the gateway to a different network.
+static void retry_task(void *arg)
+{
+    const int64_t interval_us = (int64_t)CONFIG_GW_SETUP_RETRY_INTERVAL_SEC * 1000000;
+    const int64_t attempt_us = (int64_t)CONFIG_GW_SETUP_RETRY_ATTEMPT_SEC * 1000000;
+    int64_t next_us = esp_timer_get_time() + interval_us;
+
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+
+        if (s_prov_state == PROV_CONNECTING || s_prov_state == PROV_CONNECTED) {
+            continue; // a /save attempt is running, or we are about to reboot
+        }
+        if (retries_paused()) {
+            next_us = esp_timer_get_time() + interval_us; // a full interval after they leave
+            continue;
+        }
+        if (esp_timer_get_time() < next_us) {
+            continue;
+        }
+
+        ESP_LOGI(TAG, "Setup: retrying saved network '%s'", s_saved_ssid);
+        oled_display_show("Router keresese", s_saved_ssid);
+        s_client_joined = false;
+        start_sta_attempt(s_saved_ssid, s_saved_pass, OWNER_RETRY);
+
+        int64_t deadline = esp_timer_get_time() + attempt_us;
+        while (esp_timer_get_time() < deadline && s_prov_state == PROV_CONNECTING && !s_client_joined) {
+            vTaskDelay(pdMS_TO_TICKS(250));
+        }
+
+        if (s_prov_state == PROV_CONNECTED) {
+            continue; // finish_task reboots shortly
+        }
+        // Failed, timed out, or someone joined mid-attempt (the attempt makes
+        // the AP hop channels, which would disturb them). Stop scanning.
+        if (s_attempt_owner == OWNER_RETRY) {
+            s_prov_state = PROV_IDLE;
+            s_attempt_owner = OWNER_NONE;
+            esp_wifi_disconnect();
+            ESP_LOGI(TAG, "Setup: saved network not reachable%s",
+                     s_client_joined ? " (client joined, pausing)" : ", will retry");
+        }
+        oled_display_show("Setup mode", CONFIG_GW_AP_SSID);
+        next_us = esp_timer_get_time() + interval_us;
+    }
 }
 
 static void start_setup_ap(void)
@@ -306,6 +448,9 @@ static void start_setup_ap(void)
 
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &prov_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &prov_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED, &ap_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STADISCONNECTED, &ap_event_handler, NULL));
+    touch_activity();
 
     httpd_config_t http_cfg = HTTPD_DEFAULT_CONFIG();
     http_cfg.stack_size = 6144; // the default 4096 is tight for the /save handler's form buffers
@@ -319,12 +464,22 @@ static void start_setup_ap(void)
     httpd_uri_t status_uri = { .uri = "/status", .method = HTTP_GET, .handler = setup_status_handler };
     httpd_register_uri_handler(server, &status_uri);
 
-    // Nothing else for the gateway to do until the user submits credentials
-    // and the device reboots.
+    if (s_have_saved) {
+        xTaskCreate(retry_task, "setup_retry", 4096, NULL, 4, NULL);
+        ESP_LOGI(TAG, "Setup: saved network '%s' will be retried every %d s while nobody is using the AP",
+                 s_saved_ssid, CONFIG_GW_SETUP_RETRY_INTERVAL_SEC);
+    }
+
+    // Nothing else for the main task to do: the HTTP handlers and the retry
+    // task drive everything from here, and a success reboots the device.
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
+
+// ============================================================================
+// Normal operation: STA-only with the saved credentials
+// ============================================================================
 
 // Set once the first connection succeeds. Before that, try_connect_sta()'s
 // own timeout decides when to give up and fall back to the setup AP; after
@@ -420,6 +575,12 @@ esp_err_t wifi_prov_run(void)
             have_creds = true;
         }
         nvs_close(h);
+    }
+
+    if (have_creds) {
+        strncpy(s_saved_ssid, ssid, sizeof(s_saved_ssid) - 1);
+        strncpy(s_saved_pass, pass, sizeof(s_saved_pass) - 1);
+        s_have_saved = true;
     }
 
     if (have_creds && try_connect_sta(ssid, pass)) {

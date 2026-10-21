@@ -40,6 +40,57 @@ menu "WiFi Gateway Configuration"
         int "STA connect timeout before falling back to AP mode (seconds)"
         default 30
 
+    config GW_SETUP_RETRY_INTERVAL_SEC
+        int "Saved-network retry interval while in setup mode (seconds)"
+        default 60
+        help
+            With saved credentials, a failed boot-time connect (e.g. a router
+            that is still starting after a power cut) leaves the setup AP up,
+            but the saved network is retried this often until it works, then
+            the device reboots into normal mode.
+
+    config GW_SETUP_RETRY_ATTEMPT_SEC
+        int "Length of one saved-network retry attempt (seconds)"
+        default 15
+
+    config GW_SETUP_CLIENT_PAUSE_MIN
+        int "Pause retries while somebody uses the setup AP, up to (minutes)"
+        default 10
+        help
+            Retries (which make the AP hop channels) pause while a station is
+            joined to the setup AP, so moving the gateway to a different
+            network can be configured undisturbed. The pause ends this many
+            minutes after the last sign of life (join, leave or setup-page
+            request), so a phone that auto-joined the open AP and just sits
+            there cannot block recovery forever.
+
+endmenu
+
+menu "Time sync"
+
+    config GW_NTP_SERVER_1
+        string "NTP server 1 (default for the web UI's settings page)"
+        default "hu.pool.ntp.org"
+        help
+            Editable at runtime on the gateway's settings page; these are only
+            the defaults for a gateway that never saved its own.
+
+    config GW_NTP_SERVER_2
+        string "NTP server 2"
+        default "time.cloudflare.com"
+
+    config GW_NTP_SERVER_3
+        string "NTP server 3"
+        default "time.google.com"
+
+    config GW_TIMEZONE
+        string "Timezone (POSIX TZ string)"
+        default "CET-1CEST,M3.5.0,M10.5.0/3"
+        help
+            Default is central Europe with daylight saving. CLCode01 treats the
+            time it is given as local wall-clock time, so the gateway converts
+            network time to this zone before setting CLCode01's clock.
+
 endmenu
 
 menu "OLED Display (optional)"
