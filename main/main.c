@@ -4,6 +4,8 @@
 #include "oled_display.h"
 #include "oled_button.h"
 #include "link_health.h"
+#include "time_sync.h"
+#include "clcode_sync.h"
 
 #include "nvs_flash.h"
 #include "esp_netif.h"
@@ -44,7 +46,12 @@ void app_main(void)
     // submitted); only returns once STA is actually connected.
     ESP_ERROR_CHECK(wifi_prov_run());
 
+    // Network time (SNTP + timezone), then the one-shot boot-time check of
+    // CLCode01: if it restarted too, give it the time and switch it to
+    // Zigbee mode (waits for network time without giving up).
+    time_sync_start();
     ESP_ERROR_CHECK(http_server_start());
+    clcode_sync_start();
 
     ESP_LOGI(TAG, "WiFi Gateway ready");
 }

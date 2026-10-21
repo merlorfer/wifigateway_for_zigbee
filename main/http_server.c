@@ -3,6 +3,9 @@
 #include "link_health.h"
 #include "oled_display.h"
 #include "gw_identity.h"
+#include "gw_settings.h"
+#include "time_sync.h"
+#include "clcode_sync.h"
 #include "common.h"
 
 #include "esp_http_server.h"
@@ -882,6 +885,113 @@ static esp_err_t gw_identity_post_handler(httpd_req_t *req)
 }
 
 // ============================================================================
+// GET/POST /api/gw/settings — gateway-local settings (gw_settings.c): the
+// NTP server list, the timezone and the CLCode01 auto-start switch. POST
+// accepts any subset of the fields and answers with the resulting settings.
+// The name and the OLED have their own endpoints (identity / oled above).
+// ============================================================================
+
+static esp_err_t send_settings_json(httpd_req_t *req)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON *ntp = cJSON_CreateArray();
+    for (int i = 0; i < GW_SETTINGS_NTP_COUNT; i++) {
+        char s[GW_SETTINGS_STR_MAX];
+        gw_settings_get_ntp(i, s, sizeof(s));
+        cJSON_AddItemToArray(ntp, cJSON_CreateString(s));
+    }
+    cJSON_AddItemToObject(root, "ntp", ntp);
+
+    char tz[GW_SETTINGS_STR_MAX];
+    gw_settings_get_tz(tz, sizeof(tz));
+    cJSON_AddStringToObject(root, "tz", tz);
+    cJSON_AddBoolToObject(root, "autostart", gw_settings_get_autostart());
+
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, out);
+    free(out);
+    return ESP_OK;
+}
+
+static esp_err_t gw_settings_get_handler(httpd_req_t *req)
+{
+    return send_settings_json(req);
+}
+
+static esp_err_t gw_settings_post_handler(httpd_req_t *req)
+{
+    char *body = NULL;
+    esp_err_t rr = read_body(req, &body, 1024);
+    if (rr != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Body too large or unreadable");
+        return ESP_FAIL;
+    }
+    cJSON *root = body ? cJSON_Parse(body) : NULL;
+    free(body);
+    if (!root) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON body");
+        return ESP_FAIL;
+    }
+
+    bool time_changed = false;
+
+    cJSON *ntp = cJSON_GetObjectItem(root, "ntp");
+    if (cJSON_IsArray(ntp)) {
+        for (int i = 0; i < GW_SETTINGS_NTP_COUNT; i++) {
+            cJSON *item = cJSON_GetArrayItem(ntp, i);
+            if (cJSON_IsString(item)) {
+                gw_settings_set_ntp(i, item->valuestring);
+                time_changed = true;
+            }
+        }
+    }
+    cJSON *tz = cJSON_GetObjectItem(root, "tz");
+    if (cJSON_IsString(tz)) {
+        gw_settings_set_tz(tz->valuestring);
+        time_changed = true;
+    }
+    cJSON *autostart = cJSON_GetObjectItem(root, "autostart");
+    if (cJSON_IsBool(autostart)) {
+        gw_settings_set_autostart(cJSON_IsTrue(autostart));
+    }
+    cJSON_Delete(root);
+
+    if (time_changed) {
+        time_sync_apply_settings();
+    }
+    return send_settings_json(req);
+}
+
+// ============================================================================
+// GET /api/gw/time-status — gateway-local. Whether the gateway has network
+// time, what time it is (local), and where the boot-time CLCode01 start-up
+// check (clcode_sync.c) stands.
+// ============================================================================
+
+static esp_err_t gw_time_status_get_handler(httpd_req_t *req)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "synced", time_sync_is_synced());
+    char t[24];
+    if (time_sync_local_string(t, sizeof(t))) {
+        cJSON_AddStringToObject(root, "local_time", t);
+    } else {
+        cJSON_AddNullToObject(root, "local_time");
+    }
+    cJSON_AddStringToObject(root, "clcode", clcode_sync_state());
+    cJSON_AddBoolToObject(root, "autostart", gw_settings_get_autostart());
+
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, out);
+    free(out);
+    return ESP_OK;
+}
+
+// ============================================================================
 // Startup
 // ============================================================================
 
@@ -894,7 +1004,7 @@ esp_err_t http_server_start(void)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.uri_match_fn = httpd_uri_match_wildcard;
-    config.max_uri_handlers = 36;
+    config.max_uri_handlers = 44;
     config.stack_size = 8192;
 
     httpd_handle_t server = NULL;
@@ -952,6 +1062,15 @@ esp_err_t http_server_start(void)
 
     httpd_uri_t gw_identity_post_uri = { .uri = "/api/gw/identity", .method = HTTP_POST, .handler = gw_identity_post_handler };
     httpd_register_uri_handler(server, &gw_identity_post_uri);
+
+    httpd_uri_t gw_settings_get_uri = { .uri = "/api/gw/settings", .method = HTTP_GET, .handler = gw_settings_get_handler };
+    httpd_register_uri_handler(server, &gw_settings_get_uri);
+
+    httpd_uri_t gw_settings_post_uri = { .uri = "/api/gw/settings", .method = HTTP_POST, .handler = gw_settings_post_handler };
+    httpd_register_uri_handler(server, &gw_settings_post_uri);
+
+    httpd_uri_t gw_time_status_uri = { .uri = "/api/gw/time-status", .method = HTTP_GET, .handler = gw_time_status_get_handler };
+    httpd_register_uri_handler(server, &gw_time_status_uri);
 
     httpd_uri_t gw_rules_txt_get_uri = { .uri = "/api/gw/rules.txt", .method = HTTP_GET, .handler = gw_rules_txt_get_handler };
     httpd_register_uri_handler(server, &gw_rules_txt_get_uri);
