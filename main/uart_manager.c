@@ -1,5 +1,6 @@
 #include "uart_manager.h"
 #include "common.h"
+#include "gw_settings.h"
 #include "sdkconfig.h"
 
 #include "driver/uart.h"
@@ -15,8 +16,6 @@
 static const char *TAG = "UART_MGR";
 
 #define UART_PORT       ((uart_port_t)CONFIG_GW_UART_PORT_NUM)
-#define UART_TX_GPIO    CONFIG_GW_UART_TX_GPIO
-#define UART_RX_GPIO    CONFIG_GW_UART_RX_GPIO
 #define UART_BAUD       CONFIG_GW_UART_BAUD
 
 // Large enough for the biggest realistic CLCode01 response (e.g. get_devices
@@ -211,7 +210,10 @@ esp_err_t uart_manager_init(void)
         ESP_LOGE(TAG, "uart_param_config failed: %s", esp_err_to_name(ret));
         return ret;
     }
-    ret = uart_set_pin(UART_PORT, UART_TX_GPIO, UART_RX_GPIO,
+    // Chosen on the settings page (NVS); Kconfig gives the defaults.
+    int tx_gpio, rx_gpio;
+    gw_settings_get_uart_pins(&tx_gpio, &rx_gpio);
+    ret = uart_set_pin(UART_PORT, tx_gpio, rx_gpio,
                         UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "uart_set_pin failed: %s", esp_err_to_name(ret));
@@ -225,6 +227,6 @@ esp_err_t uart_manager_init(void)
     }
 
     ESP_LOGI(TAG, "CLCode01 link ready: UART%d TX=GPIO%d RX=GPIO%d %d baud",
-             UART_PORT, UART_TX_GPIO, UART_RX_GPIO, UART_BAUD);
+             UART_PORT, tx_gpio, rx_gpio, UART_BAUD);
     return ESP_OK;
 }

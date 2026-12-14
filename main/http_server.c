@@ -11,6 +11,8 @@
 #include "esp_http_server.h"
 #include "esp_spiffs.h"
 #include "esp_log.h"
+#include "esp_system.h"
+#include "esp_timer.h"
 #include "cJSON.h"
 
 #include <string.h>
@@ -886,12 +888,29 @@ static esp_err_t gw_identity_post_handler(httpd_req_t *req)
 
 // ============================================================================
 // GET/POST /api/gw/settings — gateway-local settings (gw_settings.c): the
-// NTP server list, the timezone and the CLCode01 auto-start switch. POST
-// accepts any subset of the fields and answers with the resulting settings.
+// NTP server list, the timezone, the CLCode01 auto-start switch and the UART
+// pins. POST accepts any subset of the fields and answers with the resulting
+// settings; changed UART pins make the gateway reboot ("restarting": true).
 // The name and the OLED have their own endpoints (identity / oled above).
 // ============================================================================
 
-static esp_err_t send_settings_json(httpd_req_t *req)
+static void restart_timer_cb(void *arg)
+{
+    esp_restart();
+}
+
+// Reboot a little later, so the HTTP answer still gets out.
+static void restart_soon(void)
+{
+    const esp_timer_create_args_t args = { .callback = restart_timer_cb, .name = "gw_restart" };
+    esp_timer_handle_t timer;
+    if (esp_timer_create(&args, &timer) != ESP_OK ||
+        esp_timer_start_once(timer, 1500 * 1000) != ESP_OK) {
+        esp_restart();
+    }
+}
+
+static esp_err_t send_settings_json_ex(httpd_req_t *req, bool restarting)
 {
     cJSON *root = cJSON_CreateObject();
     cJSON *ntp = cJSON_CreateArray();
@@ -907,6 +926,19 @@ static esp_err_t send_settings_json(httpd_req_t *req)
     cJSON_AddStringToObject(root, "tz", tz);
     cJSON_AddBoolToObject(root, "autostart", gw_settings_get_autostart());
 
+    int tx, rx, pins[GW_SETTINGS_PIN_LIST_MAX];
+    gw_settings_get_uart_pins(&tx, &rx);
+    int count = gw_settings_uart_pin_list(pins, GW_SETTINGS_PIN_LIST_MAX);
+    cJSON *uart = cJSON_AddObjectToObject(root, "uart");
+    cJSON_AddNumberToObject(uart, "tx", tx);
+    cJSON_AddNumberToObject(uart, "rx", rx);
+    cJSON_AddNumberToObject(uart, "default_tx", CONFIG_GW_UART_TX_GPIO);
+    cJSON_AddNumberToObject(uart, "default_rx", CONFIG_GW_UART_RX_GPIO);
+    cJSON_AddItemToObject(uart, "pins", cJSON_CreateIntArray(pins, count));
+    if (restarting) {
+        cJSON_AddBoolToObject(root, "restarting", true);
+    }
+
     char *out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     httpd_resp_set_type(req, "application/json");
@@ -917,7 +949,7 @@ static esp_err_t send_settings_json(httpd_req_t *req)
 
 static esp_err_t gw_settings_get_handler(httpd_req_t *req)
 {
-    return send_settings_json(req);
+    return send_settings_json_ex(req, false);
 }
 
 static esp_err_t gw_settings_post_handler(httpd_req_t *req)
@@ -932,6 +964,27 @@ static esp_err_t gw_settings_post_handler(httpd_req_t *req)
     free(body);
     if (!root) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON body");
+        return ESP_FAIL;
+    }
+
+    // Check the pins before saving anything, so a refused request changes
+    // nothing.
+    int tx, rx;
+    gw_settings_get_uart_pins(&tx, &rx);
+    int new_tx = tx, new_rx = rx;
+    cJSON *uart_tx = cJSON_GetObjectItem(root, "uart_tx");
+    cJSON *uart_rx = cJSON_GetObjectItem(root, "uart_rx");
+    if (cJSON_IsNumber(uart_tx)) {
+        new_tx = uart_tx->valueint;
+    }
+    if (cJSON_IsNumber(uart_rx)) {
+        new_rx = uart_rx->valueint;
+    }
+    bool pins_changed = new_tx != tx || new_rx != rx;
+    if (pins_changed && !gw_settings_uart_pins_valid(new_tx, new_rx)) {
+        cJSON_Delete(root);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            "TX and RX must be two different, allowed GPIOs");
         return ESP_FAIL;
     }
 
@@ -961,7 +1014,15 @@ static esp_err_t gw_settings_post_handler(httpd_req_t *req)
     if (time_changed) {
         time_sync_apply_settings();
     }
-    return send_settings_json(req);
+    if (pins_changed && gw_settings_set_uart_pins(new_tx, new_rx) != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Could not save the UART pins");
+        return ESP_FAIL;
+    }
+    esp_err_t sent = send_settings_json_ex(req, pins_changed);
+    if (pins_changed) {
+        restart_soon();
+    }
+    return sent;
 }
 
 // ============================================================================

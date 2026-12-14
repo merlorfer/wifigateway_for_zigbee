@@ -89,6 +89,16 @@
     <div class="info" id="clcodeinfo">...</div>
   </section>
 
+  <section>
+    <h2>Soros kapcsolat a CLCode01-gyel</h2>
+    <label for="uarttx">TX láb (ide kösd a CLCode01 RX lábát)</label>
+    <select id="uarttx"></select>
+    <label for="uartrx">RX láb (ide kösd a CLCode01 TX lábát)</label>
+    <select id="uartrx"></select>
+    <p class="hint">A két láb nem lehet azonos. A listában csak a használható GPIO-k szerepelnek. Ha módosítod, a gateway mentés után újraindul. Ha rossz lábat választasz, a weboldal akkor is elérhető marad, és itt javíthatod.</p>
+    <div class="info" id="uartinfo">...</div>
+  </section>
+
   <div class="actions">
     <button type="button" class="primary" id="save">Mentés</button>
     <span id="msg"></span>
@@ -117,7 +127,43 @@
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body)
-    }).then(function (r) { return r.json(); });
+    }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    });
+  }
+
+  var uart = null;       // as last read from the gateway
+  var restarting = false;
+
+  function fillPins(id, pins, current, def) {
+    var sel = $(id);
+    sel.innerHTML = '';
+    pins.forEach(function (p) {
+      var o = document.createElement('option');
+      o.value = p;
+      o.textContent = 'GPIO' + p + (p === def ? ' (alapértelmezett)' : '');
+      sel.appendChild(o);
+    });
+    sel.value = current;
+  }
+
+  function showSettings(s) {
+    for (var i = 0; i < 3; i++) $('ntp' + i).value = (s.ntp && s.ntp[i]) || '';
+    $('tz').value = s.tz || '';
+    $('autostart').checked = !!s.autostart;
+    syncPreset();
+    uart = s.uart;
+    fillPins('uarttx', uart.pins, uart.tx, uart.default_tx);
+    fillPins('uartrx', uart.pins, uart.rx, uart.default_rx);
+  }
+
+  function refreshLink() {
+    jget('/api/gw/link-status').then(function (d) {
+      $('uartinfo').innerHTML = '<span class="dot' + (d.ok ? ' ok' : '') + '"></span>' + (d.ok
+        ? 'A CLCode01 válaszolt.'
+        : 'A CLCode01 még nem válaszolt az indulás óta. Ellenőrizd a bekötést és a lábakat.');
+    }).catch(function () {});
   }
 
   function setOled(on) {
@@ -151,14 +197,21 @@
       $('name').value = d.name || '';
       document.title = (d.name ? d.name + ' — ' : '') + 'Beállítások';
     }).catch(function () {});
-    jget('/api/gw/settings').then(function (s) {
-      for (var i = 0; i < 3; i++) $('ntp' + i).value = (s.ntp && s.ntp[i]) || '';
-      $('tz').value = s.tz || '';
-      $('autostart').checked = !!s.autostart;
-      syncPreset();
-    }).catch(function () { $('msg').textContent = 'A beállítások nem tölthetők be.'; $('msg').className = 'err'; });
+    jget('/api/gw/settings').then(showSettings).catch(function () { $('msg').textContent = 'A beállítások nem tölthetők be.'; $('msg').className = 'err'; });
     jget('/api/gw/oled').then(function (d) { setOled(!!d.on); }).catch(function () { $('oled').textContent = '?'; });
     refreshTime();
+    refreshLink();
+  }
+
+  // After a pin change the gateway reboots; reload once it answers again.
+  function waitForRestart() {
+    restarting = true;
+    $('msg').textContent = 'Mentve. A gateway újraindul...';
+    setTimeout(function poll() {
+      fetch('/api/gw/link-status', { cache: 'no-store' })
+        .then(function (r) { if (!r.ok) throw new Error(); location.reload(); })
+        .catch(function () { setTimeout(poll, 2000); });
+    }, 5000);
   }
 
   $('tzpreset').addEventListener('change', function () {
@@ -175,22 +228,42 @@
 
   $('save').addEventListener('click', function () {
     var btn = this, msg = $('msg');
-    btn.disabled = true; msg.className = ''; msg.textContent = 'Mentés...';
     var settings = {
       ntp: [$('ntp0').value, $('ntp1').value, $('ntp2').value],
       tz: $('tz').value,
       autostart: $('autostart').checked
     };
+    // Send the pins only if they were changed here.
+    if (uart) {
+      var tx = Number($('uarttx').value), rx = Number($('uartrx').value);
+      if (tx !== uart.tx || rx !== uart.rx) {
+        if (tx === rx) {
+          msg.textContent = 'A TX és az RX láb nem lehet azonos.'; msg.className = 'err';
+          return;
+        }
+        if (!confirm('Új lábak: TX = GPIO' + tx + ', RX = GPIO' + rx +
+                     '.\nA gateway újraindul. Folytatod?')) {
+          return;
+        }
+        settings.uart_tx = tx;
+        settings.uart_rx = rx;
+      }
+    }
+    btn.disabled = true; msg.className = ''; msg.textContent = 'Mentés...';
     jpost('/api/gw/identity', { name: $('name').value })
       .then(function (d) { document.title = (d.name ? d.name + ' — ' : '') + 'Beállítások'; $('name').value = d.name || ''; })
       .then(function () { return jpost('/api/gw/settings', settings); })
-      .then(function () { msg.textContent = 'Mentve.'; refreshTime(); })
+      .then(function (s) {
+        if (s.restarting) { waitForRestart(); return; }
+        msg.textContent = 'Mentve.'; refreshTime();
+      })
       .catch(function () { msg.textContent = 'A mentés nem sikerült.'; msg.className = 'err'; })
-      .then(function () { btn.disabled = false; });
+      .then(function () { btn.disabled = restarting; });
   });
 
   load();
   setInterval(refreshTime, 5000);
+  setInterval(refreshLink, 5000);
 })();
 </script>
 </body>

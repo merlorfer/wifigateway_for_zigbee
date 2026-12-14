@@ -28,6 +28,24 @@ esp_err_t gw_settings_set_tz(const char *tz);
 bool gw_settings_get_autostart(void);
 esp_err_t gw_settings_set_autostart(bool on);
 
+// GPIOs of the UART link to CLCode01 (the Kconfig GW_UART_*_GPIO values are
+// the defaults). uart_manager_init() reads them once, so a change needs a
+// reboot to take effect.
+#define GW_SETTINGS_PIN_LIST_MAX 24
+
+// GPIOs that may be chosen on this chip with this build: not used by flash,
+// USB, the console, strapping or the OLED, plus the Kconfig defaults.
+// Writes them in ascending order and returns how many there are.
+int gw_settings_uart_pin_list(int *pins, int max);
+bool gw_settings_uart_pins_valid(int tx, int rx);
+
+// The saved pins, or the defaults if nothing valid is saved.
+void gw_settings_get_uart_pins(int *tx, int *rx);
+
+// ESP_ERR_INVALID_ARG if the pair is not allowed. Saving the default pair
+// forgets the override, so a later Kconfig change takes effect again.
+esp_err_t gw_settings_set_uart_pins(int tx, int rx);
+
 #ifdef __cplusplus
 }
 #endif

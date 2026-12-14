@@ -61,8 +61,9 @@ gateway webes felületén, a **Soros konzol** panelen lehet nézni (ld. 7. pont)
 
 ## 3. Fizikai bekötés
 
-A jelenlegi firmware-konfiguráció szerint az alábbi lábakat kell
-összekötni (keresztben: TX → RX):
+Az alapértelmezett konfiguráció szerint az alábbi lábakat kell összekötni
+(keresztben: TX → RX). A gateway lábai a **Beállítások oldalon
+átállíthatók** (ld. 8. pont); a CLCode01 lábai nem változnak.
 
 | | WiFi Gateway (ESP32-C3) | CLCode01 (ESP32-C6) |
 |---|---|---|
@@ -250,10 +251,26 @@ saját beállítása:
 | **NTP szerver 1–3** | Az időszerverek listája; az üres mező kimarad. Internet nélküli helyen megadható helyi időszerver is. |
 | **Időzóna** | POSIX TZ szöveg. Gyors választó: Közép-Európa (alapértelmezés: `CET-1CEST,M3.5.0,M10.5.0/3`), Kelet-Európa, Nagy-Britannia, UTC, vagy egyéni. |
 | **CLCode01 automatikus indítás** | Ld. 9. pont. |
+| **TX / RX láb** | A CLCode01-gyel való soros kapcsolat GPIO-i a gateway oldalán. Alatta látszik, hogy a CLCode01 válaszolt-e. |
 
 A **Mentés** az összes mezőt egyszerre menti, az idő-beállítások azonnal
-érvénybe lépnek (újraindítás nem kell). Az oldal alján a helyi idő, a
-szinkron állapota és a CLCode01 indítás állapota is látszik.
+érvénybe lépnek. Az oldalon a helyi idő, a szinkron állapota, a CLCode01
+indítás állapota és a soros kapcsolat állapota is látszik.
+
+**A soros lábak módosítása** az egyetlen, ami újraindítással jár: mentéskor
+a gateway rákérdez, újraindul, majd az oldal magától újratöltődik. Néhány
+tudnivaló:
+
+- A TX és az RX nem lehet ugyanaz a láb.
+- A listából hiányoznak a flash, az USB, a soros konzol és a boot-módot
+  befolyásoló (strapping) lábak, valamint bekapcsolt OLED esetén az OLED
+  lábai. ESP32-C3-on a választható lábak: 0, 1, 3, 4, 5, 6, 7, 10.
+- A beépített OLED-es panelen az 5 és 6 akkor is a kijelzőre van kötve, ha
+  a firmware-ben az OLED ki van kapcsolva; lehetőleg ne ezeket válaszd.
+- Rossz láb esetén sem veszik el az elérés: a weboldal WiFi-n működik
+  tovább, ott javítható.
+- A mentett érték erősebb a fordítási alapértéknél. Ha az alapértelmezett
+  lábpárt mented vissza, újra a fordítási érték érvényes.
 
 ---
 
@@ -316,8 +333,9 @@ Ha más hardvert használsz (pl. más lábkiosztású OLED-variáns), az
 alábbi paraméterek `idf.py menuconfig`-ban állíthatók, illetve a
 tartós, verziókövetett alapértékük a
 [`sdkconfig.defaults.esp32c3`](sdkconfig.defaults.esp32c3) fájlban van.
-Ezek **fordítási idejű alapértékek**; a név, a WiFi-adatok, az NTP-szerverek
-és az időzóna futásidőben, a gateway saját NVS-ében módosítható.
+Ezek **fordítási idejű alapértékek**; a név, a WiFi-adatok, az NTP-szerverek,
+az időzóna és a soros lábak futásidőben, a gateway saját NVS-ében
+módosíthatók.
 
 | Beállítás | Alapérték | Mit jelent |
 |---|---|---|
